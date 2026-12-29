@@ -19,6 +19,7 @@ import { type AbstractEngine } from "../Engines/abstractEngine.pure";
 import { type ThinEngine } from "../Engines/thinEngine.pure";
 import { type WebGPUEngine } from "../Engines/webgpuEngine.pure";
 import { _GetVertexBufferCount } from "../Engines/WebGPU/webgpuVertexBufferLayout.functions";
+import { type IStencilState } from "../States/IStencilState";
 import { type Nullable } from "../types";
 import { Material } from "../Materials/material.pure";
 import { MaterialFlags } from "../Materials/materialFlags";
@@ -34,6 +35,7 @@ import {
 import { ShaderLanguage } from "core/Materials/shaderLanguage";
 import { type OpenPBRMaterial } from "../Materials/PBR/openpbrMaterial.pure";
 import { type IblShadowsRenderPipeline } from "./IBLShadows/iblShadowsRenderPipeline.pure";
+import { type PrePassRenderer } from "./prePassRenderer.pure";
 import { RegisterGeometryBufferRendererSceneComponent } from "./geometryBufferRendererSceneComponent.pure";
 import { _IsGaussianSplattingMesh } from "../Meshes/GaussianSplatting/gaussianSplatting.functions";
 import { GetEyeIndex } from "../Cameras/cameraEyes.functions";
@@ -46,6 +48,7 @@ import {
 } from "../Materials/materialHelper.geometryrendering";
 
 const TempDimensions = { width: 0, height: 0 };
+const TempAlphaModes: number[] = [];
 
 /** @internal */
 interface ISavedTransformationMatrix {
@@ -316,8 +319,12 @@ export class GeometryBufferRenderer {
     private _colorAttachmentCount: number = 0;
 
     private _linkedWithPrePass: boolean = false;
+    // whether the prepass being written is that of both eyes at once (multiview), or that of a render target texture (see _renderSubMeshInPrePass)
+    private _writesPrePassOfEyes = false;
+    private _writesPrePassOfTexture = false;
     // the irradiance texture of the renderer while it renders it (see _indexIrradianceTexture)
     private _indexedIrradianceTexture: Nullable<ThinTexture> = null;
+    private _prePassRenderer: PrePassRenderer;
     private _attachmentsFromPrePass: number[];
     private _renderSubMesh: (subMesh: SubMesh, prePassBatch?: _InstancesBatch) => void;
     private _useUbo: boolean;
@@ -329,24 +336,20 @@ export class GeometryBufferRenderer {
      * Sets up internal structures to share outputs with PrePassRenderer
      * This method should only be called by the PrePassRenderer itself
      */
-    public _linkPrePassRenderer() {
+    public _linkPrePassRenderer(prePassRenderer: PrePassRenderer) {
         if (this._enableObjectId || this._enableMeshBlendTag) {
             throw new Error("GeometryBufferRenderer: object ID and mesh-blending tag textures are not supported when linked to the PrePassRenderer");
         }
 
         this._linkedWithPrePass = true;
+        this._prePassRenderer = prePassRenderer;
         this._scene._setPreviousWorldMatricesRequired(this, false);
         // the prepass renders the outputs, with the direct light in its irradiance
         this._indexIrradianceTexture(null);
 
         if (this._multiRenderTarget) {
-            // its textures are the prepass's
+            // nothing is rendered in its textures (see _renderSubMeshInPrePass)
             this._multiRenderTarget._renderEyeTargetsInMultiview = false;
-            // prevents clearing of the RT since it's done by prepass
-            this._multiRenderTarget.onClearObservable.clear();
-            this._multiRenderTarget.onClearObservable.add(() => {
-                // pass
-            });
         }
     }
 
@@ -357,16 +360,7 @@ export class GeometryBufferRenderer {
      */
     public _unlinkPrePassRenderer() {
         this._linkedWithPrePass = false;
-        this.dispose();
         this._createRenderTargets();
-    }
-
-    /**
-     * Whether the prepass uses this renderer to write its textures (see _renderSubMeshInPrePass). It then renders nothing by itself.
-     * @internal
-     */
-    public get _isLinkedWithPrePass(): boolean {
-        return this._linkedWithPrePass;
     }
 
     /**
@@ -375,28 +369,46 @@ export class GeometryBufferRenderer {
      * This method should only be called by the PrePassRenderer itself
      * @param subMesh the submesh the scene drew
      * @param batch the instances the scene drew
+     * @param multiview whether both eyes are drawn at once, into texture arrays
      * @internal
      */
-    public _renderSubMeshInPrePass(subMesh: SubMesh, batch: _InstancesBatch): void {
+    public _renderSubMeshInPrePass(subMesh: SubMesh, batch: _InstancesBatch, multiview: boolean): void {
         const material = subMesh.getMaterial();
-        if (!material || material.disableColorWrite || (!this.renderTransparentMeshes && material.needAlphaBlendingForMesh(subMesh.getRenderingMesh()))) {
+        if (!material || material.disableColorWrite) {
             return;
         }
 
         const engine = this._scene.getEngine();
         const renderPassId = engine.currentRenderPassId;
-        const alphaMode = engine.getAlphaMode();
+        const alphaModes = TempAlphaModes;
+        alphaModes.length = 0;
+        for (let i = 0; i < Math.max(material.alphaModes.length, 1); i++) {
+            alphaModes.push(engine.getAlphaMode(i));
+            engine.setAlphaMode(Constants.ALPHA_DISABLE, true, i);
+        }
         const depthWrite = engine.getDepthWrite();
         const depthFunction = engine.getDepthFunction();
+        const stencilStateComposer = engine.stencilStateComposer;
+        const stencilTest = engine.getStencilBuffer();
+        const useStencilGlobalOnly = stencilStateComposer.useStencilGlobalOnly;
 
         // the draw wrappers of the scene are not the ones of the geometry buffer
         engine.currentRenderPassId = this._multiRenderTarget.renderPassId;
         engine.bindAttachments(this._attachmentsFromPrePass);
-        engine.setAlphaMode(Constants.ALPHA_DISABLE);
         engine.setDepthWrite(false);
         // the depth of the submesh is already in the depth buffer: a strict test would reject it
         const drawnWith = material.depthFunction || depthFunction;
-        if (drawnWith === Constants.LESS) {
+        const stencil = !useStencilGlobalOnly && material.stencil.enabled ? material.stencil : engine.stencilState;
+        const changesStencil = ChangesStencil(stencil);
+        if (changesStencil) {
+            // the stencil is changed once, by the draw of the scene
+            stencilStateComposer.useStencilGlobalOnly = true;
+            engine.setStencilBuffer(false);
+        }
+        if (changesStencil && depthWrite && (stencil.func !== Constants.ALWAYS || stencil.backFunc !== Constants.ALWAYS)) {
+            // that draw may have changed what its stencil test reads: the pixels that passed the test are those holding the depth of the submesh
+            engine.setDepthFunction(Constants.EQUAL);
+        } else if (drawnWith === Constants.LESS) {
             engine.setDepthFunctionToLessOrEqual();
         } else if (drawnWith === Constants.GREATER) {
             engine.setDepthFunctionToGreaterOrEqual();
@@ -404,13 +416,22 @@ export class GeometryBufferRenderer {
             engine.setDepthFunction(drawnWith);
         }
 
+        this._velocityEye = GetEyeIndex(this._scene.activeCamera);
+        this._writesPrePassOfEyes = multiview;
+        this._writesPrePassOfTexture = !this._prePassRenderer.currentRTisSceneRT;
+
         this._renderSubMesh(subMesh, batch);
 
-        if (depthFunction) {
-            engine.setDepthFunction(depthFunction);
-        }
+        this._writesPrePassOfEyes = false;
+        this._writesPrePassOfTexture = false;
+        engine.setStencilBuffer(stencilTest);
+        stencilStateComposer.useStencilGlobalOnly = useStencilGlobalOnly;
+        engine.setDepthFunction(depthFunction!);
         engine.setDepthWrite(depthWrite);
-        engine.setAlphaMode(alphaMode);
+        for (let i = 0; i < alphaModes.length; i++) {
+            // (without the depth write that goes with the mode)
+            engine.setAlphaMode(alphaModes[i], true, i);
+        }
         engine.currentRenderPassId = renderPassId;
         // the next mesh of the scene binds its material again, even if it is the one of the previous mesh
         this._scene.resetCachedMaterial();
@@ -1377,6 +1398,10 @@ export class GeometryBufferRenderer {
             defines.push("#define SCENE_MRT_COUNT " + this._colorAttachmentCount);
         }
 
+        if (this._writesPrePassOfEyes && this._useUbo) {
+            defines.push("#define MULTIVIEW");
+        }
+
         PrepareStringDefinesForClipPlanes(material, this._scene, defines);
 
         const camera = this._multiRenderTarget.activeCamera ?? this._scene.activeCamera;
@@ -1716,7 +1741,8 @@ export class GeometryBufferRenderer {
 
             // Velocity: the history of the eye being rendered (see _getVelocityHistory)
             const velocity = this._enableVelocity || this._enableVelocityLinear;
-            const history = velocity ? this._getVelocityHistory(effectiveMesh, renderingMesh) : null;
+            // (the prepass has the velocity of the cameras only: a mesh doesn't move in the prepass of a render target texture)
+            const history = velocity && !this._writesPrePassOfTexture ? this._getVelocityHistory(effectiveMesh, renderingMesh) : null;
 
             // Managing instances
             const batch = prePassBatch ?? renderingMesh._getInstancesRenderList(subMesh._id, !!subMesh.getReplacementMesh());
@@ -2004,6 +2030,8 @@ export class GeometryBufferRenderer {
 
                     if (history) {
                         effect.setMatrices("mPreviousBones", this._velocityEye > 0 ? history.bones! : this._previousBonesTransformationMatrices[renderingMesh.uniqueId]);
+                    } else if (velocity) {
+                        effect.setMatrices("mPreviousBones", skeleton.getTransformMatrices(renderingMesh));
                     }
                 }
 
@@ -2014,9 +2042,9 @@ export class GeometryBufferRenderer {
                 }
 
                 // Velocity
-                if (history) {
-                    effect.setMatrix("previousWorld", history.world);
-                    effect.setMatrix("previousViewProjection", history.viewProjection);
+                if (velocity) {
+                    effect.setMatrix("previousWorld", history?.world ?? world);
+                    effect.setMatrix("previousViewProjection", history?.viewProjection ?? scene.getTransformMatrix());
                 }
 
                 if (this._enableObjectId) {
@@ -2214,6 +2242,24 @@ export class GeometryBufferRenderer {
 
         return target;
     }
+}
+
+/**
+ * Tells whether drawing with a stencil state can change the stencil buffer.
+ * @param stencil the stencil state
+ * @returns whether it can
+ */
+function ChangesStencil(stencil: IStencilState): boolean {
+    return (
+        stencil.enabled &&
+        stencil.mask !== 0 &&
+        (stencil.opStencilFail !== Constants.KEEP ||
+            stencil.opDepthFail !== Constants.KEEP ||
+            stencil.opStencilDepthPass !== Constants.KEEP ||
+            stencil.backOpStencilFail !== Constants.KEEP ||
+            stencil.backOpDepthFail !== Constants.KEEP ||
+            stencil.backOpStencilDepthPass !== Constants.KEEP)
+    );
 }
 
 // The UV sets of a mesh, by the coordinates index of a texture

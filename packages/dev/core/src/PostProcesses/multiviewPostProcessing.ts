@@ -273,6 +273,13 @@ export class MultiviewPostProcessing {
     }
 
     /**
+     * Gets the target the scene renders the views of the eyes into, null when it was not created
+     */
+    public get sceneTarget(): Nullable<RenderTargetWrapper> {
+        return this._sceneTarget;
+    }
+
+    /**
      * Binds the multiview framebuffer of the scene target
      */
     public bindSceneTarget(): void {

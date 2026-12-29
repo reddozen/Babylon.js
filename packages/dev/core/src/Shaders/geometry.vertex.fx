@@ -140,6 +140,13 @@ varying vec4 vPreviousPosition;
 #endif
 
 
+// With multiview, both eyes render in one draw: the view of the eye the vertex is for
+#ifdef MULTIVIEW
+    #define eyeView (gl_ViewID_OVR == 0u ? view : viewR)
+#else
+    #define eyeView view
+#endif
+
 #define CUSTOM_VERTEX_DEFINITIONS
 
 void main(void)
@@ -173,18 +180,18 @@ void main(void)
 	vec4 worldPos = vec4(finalWorld * vec4(positionUpdated, 1.0));
 
 	#ifdef BUMP
-		vWorldView = view * finalWorld;
+		vWorldView = eyeView * finalWorld;
 		mat3 normalWorld = mat3(finalWorld);
 		vNormalW = normalize(normalWorld * normalUpdated);
 	#else
         #ifdef NORMAL_WORLDSPACE
 			vNormalV = normalize(vec3(finalWorld * vec4(normalUpdated, 0.0)));
 		#else
-			vNormalV = normalize(vec3((view * finalWorld) * vec4(normalUpdated, 0.0)));
+			vNormalV = normalize(vec3((eyeView * finalWorld) * vec4(normalUpdated, 0.0)));
 		#endif
 	#endif
 
-	vViewPos = view * worldPos;
+	vViewPos = eyeView * worldPos;
 
 	#if (defined(VELOCITY) || defined(VELOCITY_LINEAR)) && defined(BONES_VELOCITY_ENABLED)
 		vCurrentPosition = viewProjection * finalWorld * vec4(positionUpdated, 1.0);
@@ -226,9 +233,25 @@ void main(void)
 	#endif
 
 	#ifdef PROJECT_WORLD_VIEW_PROJECTION
-		gl_Position = viewProjection * finalWorld * vec4(positionUpdated, 1.0);
+		#ifdef MULTIVIEW
+			if (gl_ViewID_OVR == 0u) {
+				gl_Position = viewProjection * finalWorld * vec4(positionUpdated, 1.0);
+			} else {
+				gl_Position = viewProjectionR * finalWorld * vec4(positionUpdated, 1.0);
+			}
+		#else
+			gl_Position = viewProjection * finalWorld * vec4(positionUpdated, 1.0);
+		#endif
 	#else
-		gl_Position = viewProjection * worldPos;
+		#ifdef MULTIVIEW
+			if (gl_ViewID_OVR == 0u) {
+				gl_Position = viewProjection * worldPos;
+			} else {
+				gl_Position = viewProjectionR * worldPos;
+			}
+		#else
+			gl_Position = viewProjection * worldPos;
+		#endif
 	#endif
 
 	#include<clipPlaneVertex>

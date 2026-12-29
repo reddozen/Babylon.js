@@ -482,10 +482,10 @@ export class PrePassRenderer {
         return this._currentTarget.renderTargetTexture ? (this._lastSceneTarget ?? this.defaultRT) : this._currentTarget;
     }
 
-    // True if every pass renders the prepass at the size of the canvas: the geometry buffer and depth peeling renderers share textures of
-    // the prepass with buffers they create at the size of the canvas (or of the bound target, which then must keep that size)
+    // True if every pass renders the prepass at the size of the canvas: the depth peeling renderer shares textures of the prepass with
+    // buffers it creates at the size of the canvas (or of the bound target, which then must keep that size)
     private get _keepsCanvasSize(): boolean {
-        return !!this._geometryBuffer || (this._scene.useOrderIndependentTransparency && !!this._scene._depthPeelingRenderer);
+        return this._scene.useOrderIndependentTransparency && !!this._scene._depthPeelingRenderer;
     }
 
     /**
@@ -745,7 +745,7 @@ export class PrePassRenderer {
         this._updateForPlan();
     }
 
-    private _geometryBuffer: Nullable<GeometryBufferRenderer>;
+    private _geometryBuffer: Nullable<GeometryBufferRenderer> = null;
 
     /**
      * Prevents the PrePassRenderer from using the GeometryBufferRenderer as a fallback
@@ -754,19 +754,22 @@ export class PrePassRenderer {
 
     private _refreshGeometryBufferRendererLink() {
         if (!this.doNotUseGeometryRendererFallback) {
-            this._geometryBuffer = this._scene.enableGeometryBufferRenderer();
-
-            if (!this._geometryBuffer) {
-                // Not supported
+            if (this._geometryBuffer) {
+                return;
+            }
+            // It isn't the one of the scene, which renders its own textures for the features that read them. It draws in the target of the
+            // prepass: its textures are never rendered.
+            const geometryBuffer = new GeometryBufferRenderer(this._scene, { width: 1, height: 1 });
+            if (!geometryBuffer.isSupported) {
+                geometryBuffer.dispose();
                 this.doNotUseGeometryRendererFallback = true;
                 return;
             }
 
-            this._geometryBuffer._linkPrePassRenderer();
+            geometryBuffer._linkPrePassRenderer(this);
+            this._geometryBuffer = geometryBuffer;
         } else {
-            if (this._geometryBuffer) {
-                this._geometryBuffer._unlinkPrePassRenderer();
-            }
+            this._geometryBuffer?.dispose();
             this._geometryBuffer = null;
             this._scene.disableGeometryBufferRenderer();
         }
@@ -1016,7 +1019,7 @@ export class PrePassRenderer {
         const canvasWidth = this._engine.getRenderWidth(true);
         const canvasHeight = this._engine.getRenderHeight(true);
         if (this._keepsCanvasSize) {
-            // The geometry buffer or depth peeling renderer shares textures of the default target: the scene keeps that single target, at
+            // The depth peeling renderer shares textures of the default target: the scene keeps that single target, at
             // the size of the canvas, for every camera, as it always did
             return this._useSceneTarget(defaultRT, null, defaultRT.getRenderWidth() !== canvasWidth || defaultRT.getRenderHeight() !== canvasHeight);
         }
@@ -1378,19 +1381,21 @@ export class PrePassRenderer {
      * @internal
      */
     public _renderGeometryBufferFallback(effect: Effect, subMesh: SubMesh, batch: _InstancesBatch): void {
-        if (!this._geometryBuffer || !this.enabled || !this._currentTarget.enabled || !this.currentRTisSceneRT) {
+        if (!this._geometryBuffer || !this.enabled || !this._currentTarget.enabled) {
             return;
         }
-        // (a multiview camera renders both eyes into texture arrays, which the geometry buffer shaders can't write)
+        // (a render target texture without a prepass can be drawn in between)
+        const multiviewPostProcessing = this._getMultiviewPostProcessing();
         const target = this._engine._currentRenderTarget;
-        if (!target || target !== this._currentTarget.renderTarget) {
+        if (!target || target !== (multiviewPostProcessing ? multiviewPostProcessing.sceneTarget : this._currentTarget.renderTarget)) {
             return;
         }
         const material = subMesh.getMaterial();
         if (!material || (effect._multiTarget && material.isPrePassCapable) || this.excludedMaterials.indexOf(material) !== -1) {
             return;
         }
-        this._geometryBuffer._renderSubMeshInPrePass(subMesh, batch);
+        this._geometryBuffer.excludedSkinnedMeshesFromVelocity = this.excludedSkinnedMesh;
+        this._geometryBuffer._renderSubMeshInPrePass(subMesh, batch, !!multiviewPostProcessing);
     }
 
     private _reinitializeAttachments() {
@@ -2695,6 +2700,8 @@ export class PrePassRenderer {
             this.renderTargets[i].dispose();
         }
         this._plan = null;
+        this._geometryBuffer?.dispose();
+        this._geometryBuffer = null;
 
         for (let i = 0; i < this._effectConfigurations.length; i++) {
             if (this._effectConfigurations[i].dispose) {

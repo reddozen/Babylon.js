@@ -16,6 +16,8 @@ import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { ImageProcessingPostProcess } from "core/PostProcesses/imageProcessingPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
 import { PBRMaterial } from "core/Materials/PBR/pbrMaterial";
+import { type Mesh } from "core/Meshes/mesh";
+import { type Effect } from "core/Materials/effect";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
 import "core/Meshes/instancedMesh";
 import { RenderTargetTexture } from "core/Materials/Textures/renderTargetTexture";
@@ -642,6 +644,43 @@ describe("Post-processes of a camera rendering both eyes at once (multiview)", (
             ]);
             // the first post-process of each eye reads the prepass
             expect((eyes[1]._postProcesses[0] as any)._forcedOutputTexture).toBe(prePassRenderer.defaultRT.renderTarget);
+        });
+
+        it("writes the prepass of both eyes at once for a material that can't, with the geometry buffer renderer", async () => {
+            const head = createHead();
+            const prePassRenderer = scene.enablePrePassRenderer()!;
+            prePassRenderer.doNotUseGeometryRendererFallback = false;
+            const pass = new PassPostProcess("pass", 1, head);
+            pass._prePassEffectConfiguration = { name: "depth", texturesRequired: [Constants.PREPASS_DEPTH_TEXTURE_TYPE], enabled: true };
+            addEyes(head);
+            renderMultiview(head);
+            const box = scene.getMeshByName("box") as Mesh;
+            const material = new StandardMaterial("material", scene);
+            vi.spyOn(material, "isPrePassCapable", "get").mockReturnValue(false);
+            box.material = material;
+            const draws: { target: unknown; effect: Effect }[] = [];
+            const draw = box._draw;
+            vi.spyOn(box, "_draw").mockImplementation(function (this: Mesh, ...args) {
+                draws.push({ target: engine._currentRenderTarget, effect: (engine as any)._currentEffect });
+                return draw.apply(this, args);
+            });
+
+            await vi.waitFor(
+                async () => {
+                    draws.length = 0;
+                    await render();
+                    expect(draws.length).toBe(2);
+                },
+                { timeout: 5000, interval: 5 }
+            );
+
+            const target = (head._multiviewPostProcessing as any)._sceneTarget;
+            expect(target).toBeTruthy();
+            expect(draws.map((draw) => draw.target)).toEqual([target, target]);
+            expect(draws[1].effect.name).toBe("geometry");
+            expect(draws[1].effect.defines).toContain("#define MULTIVIEW");
+            // each eye with its own view
+            expect(draws[1].effect._vertexSourceCodeBeforeMigration).toContain("viewProjectionR");
         });
 
         // a post-process reading the depth of the prepass (SSAO2, for e.g.)
