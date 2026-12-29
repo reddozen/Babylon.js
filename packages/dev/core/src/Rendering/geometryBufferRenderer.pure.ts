@@ -6,14 +6,12 @@ import { type SubMesh } from "../Meshes/subMesh.pure";
 import { Constants } from "../Engines/constants";
 import { type SmartArray } from "../Misc/smartArray";
 import { Texture } from "../Materials/Textures/texture.pure";
-import { type InternalTexture } from "../Materials/Textures/internalTexture";
 import { type BaseTexture } from "../Materials/Textures/baseTexture.pure";
 import { type ThinTexture } from "../Materials/Textures/thinTexture";
 import { MultiRenderTarget } from "../Materials/Textures/multiRenderTarget.pure";
-import { type PrePassRenderer } from "../Rendering/prePassRenderer.pure";
 import { type Scene } from "../scene.pure";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
-import { type Mesh } from "../Meshes/mesh.pure";
+import { type Mesh, type _InstancesBatch } from "../Meshes/mesh.pure";
 import { Color4 } from "../Maths/math.color.pure";
 import { _WarnImport } from "../Misc/devTools";
 import { type Observer } from "../Misc/observable.pure";
@@ -320,8 +318,8 @@ export class GeometryBufferRenderer {
     private _linkedWithPrePass: boolean = false;
     // the irradiance texture of the renderer while it renders it (see _indexIrradianceTexture)
     private _indexedIrradianceTexture: Nullable<ThinTexture> = null;
-    private _prePassRenderer: PrePassRenderer;
     private _attachmentsFromPrePass: number[];
+    private _renderSubMesh: (subMesh: SubMesh, prePassBatch?: _InstancesBatch) => void;
     private _useUbo: boolean;
 
     protected _cachedDefines: string;
@@ -331,13 +329,12 @@ export class GeometryBufferRenderer {
      * Sets up internal structures to share outputs with PrePassRenderer
      * This method should only be called by the PrePassRenderer itself
      */
-    public _linkPrePassRenderer(prePassRenderer: PrePassRenderer) {
+    public _linkPrePassRenderer() {
         if (this._enableObjectId || this._enableMeshBlendTag) {
             throw new Error("GeometryBufferRenderer: object ID and mesh-blending tag textures are not supported when linked to the PrePassRenderer");
         }
 
         this._linkedWithPrePass = true;
-        this._prePassRenderer = prePassRenderer;
         this._scene._setPreviousWorldMatricesRequired(this, false);
         // the prepass renders the outputs, with the direct light in its irradiance
         this._indexIrradianceTexture(null);
@@ -360,7 +357,63 @@ export class GeometryBufferRenderer {
      */
     public _unlinkPrePassRenderer() {
         this._linkedWithPrePass = false;
+        this.dispose();
         this._createRenderTargets();
+    }
+
+    /**
+     * Whether the prepass uses this renderer to write its textures (see _renderSubMeshInPrePass). It then renders nothing by itself.
+     * @internal
+     */
+    public get _isLinkedWithPrePass(): boolean {
+        return this._linkedWithPrePass;
+    }
+
+    /**
+     * Writes the outputs of a submesh into the render target of the prepass, which is bound, right after the scene drew the submesh there:
+     * its material wrote the color and the depth, but can't write the other textures. The depth buffer is the one of the scene.
+     * This method should only be called by the PrePassRenderer itself
+     * @param subMesh the submesh the scene drew
+     * @param batch the instances the scene drew
+     * @internal
+     */
+    public _renderSubMeshInPrePass(subMesh: SubMesh, batch: _InstancesBatch): void {
+        const material = subMesh.getMaterial();
+        if (!material || material.disableColorWrite || (!this.renderTransparentMeshes && material.needAlphaBlendingForMesh(subMesh.getRenderingMesh()))) {
+            return;
+        }
+
+        const engine = this._scene.getEngine();
+        const renderPassId = engine.currentRenderPassId;
+        const alphaMode = engine.getAlphaMode();
+        const depthWrite = engine.getDepthWrite();
+        const depthFunction = engine.getDepthFunction();
+
+        // the draw wrappers of the scene are not the ones of the geometry buffer
+        engine.currentRenderPassId = this._multiRenderTarget.renderPassId;
+        engine.bindAttachments(this._attachmentsFromPrePass);
+        engine.setAlphaMode(Constants.ALPHA_DISABLE);
+        engine.setDepthWrite(false);
+        // the depth of the submesh is already in the depth buffer: a strict test would reject it
+        const drawnWith = material.depthFunction || depthFunction;
+        if (drawnWith === Constants.LESS) {
+            engine.setDepthFunctionToLessOrEqual();
+        } else if (drawnWith === Constants.GREATER) {
+            engine.setDepthFunctionToGreaterOrEqual();
+        } else if (drawnWith) {
+            engine.setDepthFunction(drawnWith);
+        }
+
+        this._renderSubMesh(subMesh, batch);
+
+        if (depthFunction) {
+            engine.setDepthFunction(depthFunction);
+        }
+        engine.setDepthWrite(depthWrite);
+        engine.setAlphaMode(alphaMode);
+        engine.currentRenderPassId = renderPassId;
+        // the next mesh of the scene binds its material again, even if it is the one of the previous mesh
+        this._scene.resetCachedMaterial();
     }
 
     /**
@@ -428,15 +481,6 @@ export class GeometryBufferRenderer {
      */
     public _setAttachments(attachments: number[]) {
         this._attachmentsFromPrePass = attachments;
-    }
-
-    /**
-     * @internal
-     * Replaces the first texture which is hard coded as a depth texture in the geometry buffer
-     * Useful when linking textures of the prepass renderer
-     */
-    public _linkInternalTexture(internalTexture: InternalTexture) {
-        this._multiRenderTarget.setInternalTexture(internalTexture, 0, false);
     }
 
     /**
@@ -1653,7 +1697,7 @@ export class GeometryBufferRenderer {
         });
 
         // Custom render function
-        const renderSubMesh = (subMesh: SubMesh): void => {
+        const renderSubMesh = (subMesh: SubMesh, prePassBatch?: _InstancesBatch): void => {
             const renderingMesh = subMesh.getRenderingMesh();
             const effectiveMesh = subMesh.getEffectiveMesh();
             const scene = this._scene;
@@ -1675,7 +1719,7 @@ export class GeometryBufferRenderer {
             const history = velocity ? this._getVelocityHistory(effectiveMesh, renderingMesh) : null;
 
             // Managing instances
-            const batch = renderingMesh._getInstancesRenderList(subMesh._id, !!subMesh.getReplacementMesh());
+            const batch = prePassBatch ?? renderingMesh._getInstancesRenderList(subMesh._id, !!subMesh.getReplacementMesh());
 
             if (batch.mustReturn) {
                 return;
@@ -2015,6 +2059,8 @@ export class GeometryBufferRenderer {
             }
         };
 
+        this._renderSubMesh = renderSubMesh;
+
         this._multiRenderTarget.customIsReadyFunction = (mesh: AbstractMesh, refreshRate: number, preWarm?: boolean) => {
             if ((preWarm || refreshRate === 0) && mesh.subMeshes) {
                 for (let i = 0; i < mesh.subMeshes.length; ++i) {
@@ -2050,10 +2096,8 @@ export class GeometryBufferRenderer {
             this._velocityEye = this._enableVelocity || this._enableVelocityLinear ? GetEyeIndex(this._scene.activeCamera) : 0;
 
             if (this._linkedWithPrePass) {
-                if (!this._prePassRenderer.enabled) {
-                    return;
-                }
-                this._scene.getEngine().bindAttachments(this._attachmentsFromPrePass);
+                // the prepass draws the submeshes into its own render target (see _renderSubMeshInPrePass)
+                return;
             }
 
             if (depthOnlySubMeshes.length) {

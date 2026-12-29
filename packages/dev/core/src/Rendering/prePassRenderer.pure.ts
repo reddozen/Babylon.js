@@ -10,6 +10,7 @@ import { _WarnImport } from "../Misc/devTools";
 import { Color4 } from "../Maths/math.color.pure";
 import { type Nullable } from "../types";
 import { type AbstractMesh } from "../Meshes/abstractMesh.pure";
+import { type _InstancesBatch } from "../Meshes/mesh.pure";
 import { type Camera } from "../Cameras/camera.pure";
 import { Material } from "../Materials/material.pure";
 import { type SubMesh } from "../Meshes/subMesh.pure";
@@ -761,7 +762,7 @@ export class PrePassRenderer {
                 return;
             }
 
-            this._geometryBuffer._linkPrePassRenderer(this);
+            this._geometryBuffer._linkPrePassRenderer();
         } else {
             if (this._geometryBuffer) {
                 this._geometryBuffer._unlinkPrePassRenderer();
@@ -783,7 +784,6 @@ export class PrePassRenderer {
 
     private _enabled: boolean = false;
 
-    private readonly _geometryBufferRenderList: AbstractMesh[] = [];
     private _needsCompositionForThisPass = false;
     private readonly _postProcessesSourceForThisPass: PostProcess[] = [];
     private readonly _postProcessChainForThisPass: PostProcess[] = [];
@@ -1365,12 +1365,32 @@ export class PrePassRenderer {
                 } else {
                     this._engine.restoreSingleAttachment();
                 }
-
-                if (this._geometryBuffer && this.currentRTisSceneRT && !excluded) {
-                    this._geometryBuffer.renderList!.push(subMesh.getRenderingMesh());
-                }
             }
         }
+    }
+
+    /**
+     * Writes the textures of the prepass with the geometry buffer renderer, for a submesh whose material can't write them, once the scene
+     * drew it (see doNotUseGeometryRendererFallback)
+     * @param effect The effect the submesh was drawn with
+     * @param subMesh The submesh that was drawn
+     * @param batch The instances that were drawn
+     * @internal
+     */
+    public _renderGeometryBufferFallback(effect: Effect, subMesh: SubMesh, batch: _InstancesBatch): void {
+        if (!this._geometryBuffer || !this.enabled || !this._currentTarget.enabled || !this.currentRTisSceneRT) {
+            return;
+        }
+        // (a multiview camera renders both eyes into texture arrays, which the geometry buffer shaders can't write)
+        const target = this._engine._currentRenderTarget;
+        if (!target || target !== this._currentTarget.renderTarget) {
+            return;
+        }
+        const material = subMesh.getMaterial();
+        if (!material || (effect._multiTarget && material.isPrePassCapable) || this.excludedMaterials.indexOf(material) !== -1) {
+            return;
+        }
+        this._geometryBuffer._renderSubMeshInPrePass(subMesh, batch);
     }
 
     private _reinitializeAttachments() {
@@ -1425,8 +1445,6 @@ export class PrePassRenderer {
                 texturesActivated.push(false);
             }
 
-            this._geometryBuffer._linkInternalTexture(this.defaultRT.getInternalTexture()!);
-
             const matches = [
                 {
                     prePassConstant: Constants.PREPASS_DEPTH_TEXTURE_TYPE,
@@ -1450,7 +1468,7 @@ export class PrePassRenderer {
                 },
             ];
 
-            // replace textures in the geometryBuffer RT
+            // the outputs of the geometry buffer renderer, at the indices of the prepass
             for (let i = 0; i < matches.length; i++) {
                 const index = this._mrtLayout.indexOf(matches[i].prePassConstant);
                 if (index !== -1) {
@@ -1489,13 +1507,6 @@ export class PrePassRenderer {
 
         if (!this.enabled || !this._currentTarget.enabled) {
             return;
-        }
-
-        if (this._geometryBuffer) {
-            this._geometryBufferRenderList.length = 0;
-            if (this._geometryBuffer.renderList !== this._geometryBufferRenderList) {
-                this._geometryBuffer.renderList = this._geometryBufferRenderList;
-            }
         }
 
         // A render target texture leaving the post-processes of its camera to its prepass (RenderTargetTexture._prePassPreparesFrame): they

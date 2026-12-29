@@ -18,6 +18,7 @@ import { StandardMaterial } from "core/Materials/standardMaterial";
 import { Vector3 } from "core/Maths/math.vector";
 import { Viewport } from "core/Maths/math.viewport";
 import { CreateBox } from "core/Meshes/Builders/boxBuilder";
+import { type Mesh } from "core/Meshes/mesh";
 import { ImageProcessingPostProcess } from "core/PostProcesses/imageProcessingPostProcess";
 import { PassPostProcess } from "core/PostProcesses/passPostProcess";
 import { PostProcess } from "core/PostProcesses/postProcess";
@@ -268,7 +269,7 @@ describe("PrePassRenderer targets of the scene", () => {
             expect([prePass.defaultRT.getRenderWidth(), prePass.defaultRT.getRenderHeight()]).toEqual(CanvasSize);
             take(created);
             take(disposed);
-            const link = vi.spyOn(geometryBuffer, "setInternalTexture");
+            const render = vi.spyOn(geometryBuffer, "render");
 
             for (let i = 0; i < 6; i++) {
                 frame();
@@ -277,12 +278,130 @@ describe("PrePassRenderer targets of the scene", () => {
                     expect(pass.target).toBe(prePass.defaultRT);
                     expect(pass.bound).toBe(prePass.defaultRT.renderTarget);
                 }
-                // the geometry buffer shares the first texture of that target
-                expect(geometryBuffer.getInternalTexture()).toBe(prePass.defaultRT.getInternalTexture());
             }
             expect(take(created)).toEqual([]);
             expect(take(disposed)).toEqual([]);
-            expect(link).not.toHaveBeenCalled();
+            // the geometry buffer renderer draws in the target of the prepass
+            expect(render).not.toHaveBeenCalled();
+        });
+    });
+
+    describe("the fallback of a material that can't write the prepass", () => {
+        const setupFallback = async (configure?: (material: StandardMaterial) => void) => {
+            const main = camera("main");
+            const box = CreateBox("box", { size: 1 }, scene);
+            const material = new StandardMaterial("material", scene);
+            vi.spyOn(material, "isPrePassCapable", "get").mockReturnValue(false);
+            configure?.(material);
+            box.material = material;
+            const { prePass } = await setup([main], { linkGeometryBuffer: true });
+            const geometryBuffer = scene.geometryBufferRenderer!;
+            await vi.waitFor(
+                () => {
+                    frame();
+                    expect(geometryBuffer.isReady(box.subMeshes[0], false)).toBe(true);
+                },
+                { timeout: 5000, interval: 5 }
+            );
+            return { main, box, prePass, geometryBuffer };
+        };
+
+        // the state of the engine at each draw of the mesh
+        const watchDraws = (box: Mesh) => {
+            const draws: { target: Nullable<RenderTargetWrapper>; attachments: number[]; pass: number; depthWrite: boolean; depthFunction: Nullable<number>; alphaMode: number }[] =
+                [];
+            const bindAttachments = vi.mocked(engine.bindAttachments);
+            const draw = box._draw;
+            vi.spyOn(box, "_draw").mockImplementation(function (this: Mesh, ...args) {
+                draws.push({
+                    target: engine._currentRenderTarget,
+                    attachments: bindAttachments.mock.lastCall![0],
+                    pass: engine.currentRenderPassId,
+                    depthWrite: engine.getDepthWrite(),
+                    depthFunction: engine.getDepthFunction(),
+                    alphaMode: engine.getAlphaMode(),
+                });
+                return draw.apply(this, args);
+            });
+            return draws;
+        };
+
+        it("writes the other textures of the prepass right after the scene draws the mesh, in the same target", async () => {
+            const { box, prePass, geometryBuffer } = await setupFallback();
+            const draws = watchDraws(box);
+            const gBuffer = geometryBuffer.getGBuffer();
+            const render = vi.spyOn(gBuffer, "render");
+
+            frame();
+
+            expect(draws.length).toBe(2);
+            expect(draws.map((draw) => draw.target)).toEqual([prePass.defaultRT.renderTarget, prePass.defaultRT.renderTarget]);
+            expect(draws[0].attachments).toEqual([1, ...prePass.defaultRT.textures.slice(1).map(() => 0)]);
+            expect(draws[1].attachments[0]).toBe(0);
+            for (const type of [Constants.PREPASS_DEPTH_TEXTURE_TYPE, Constants.PREPASS_NORMAL_TEXTURE_TYPE]) {
+                const index = prePass.getIndex(type);
+                expect(draws[1].attachments[index]).toBe(index + 1);
+            }
+            expect(draws[1].pass).toBe(gBuffer.renderPassId);
+            expect(draws[1].depthWrite).toBe(false);
+            expect(render).not.toHaveBeenCalled();
+        });
+
+        it("draws at the depth of the mesh with a strict depth test, and restores the states of the scene", async () => {
+            const { box } = await setupFallback((material) => (material.depthFunction = Constants.LESS));
+            const states = () => [engine.currentRenderPassId, engine.getDepthWrite(), engine.getDepthFunction(), engine.getAlphaMode()];
+            const draws = watchDraws(box);
+            const seen: ReturnType<typeof states>[] = [];
+            const fallback = vi.spyOn(scene.prePassRenderer!, "_renderGeometryBufferFallback");
+            const original = PrePassRenderer.prototype._renderGeometryBufferFallback;
+            fallback.mockImplementation(function (this: PrePassRenderer, ...args) {
+                seen.push(states());
+                original.apply(this, args);
+                seen.push(states());
+            });
+
+            frame();
+
+            expect(draws.map((draw) => draw.depthFunction)).toEqual([Constants.LESS, Constants.LEQUAL]);
+            expect(seen.length).toBe(2);
+            expect(seen[1]).toEqual(seen[0]);
+        });
+
+        it("draws nothing for an excluded material, nor for a transparent mesh when the geometry buffer skips them", async () => {
+            const { box, prePass, geometryBuffer } = await setupFallback();
+            const draws = watchDraws(box);
+
+            prePass.excludedMaterials.push(box.material!);
+            frame();
+            expect(draws.length).toBe(1);
+
+            prePass.excludedMaterials.length = 0;
+            box.material!.alpha = 0.5;
+            geometryBuffer.renderTransparentMeshes = false;
+            draws.length = 0;
+            frame();
+            expect(draws.length).toBe(1);
+
+            geometryBuffer.renderTransparentMeshes = true;
+            draws.length = 0;
+            frame();
+            expect(draws.length).toBe(2);
+            expect(draws[1].alphaMode).toBe(Constants.ALPHA_DISABLE);
+        });
+
+        it("keeps the textures of the prepass when the geometry buffer renderer is disposed, and releases its own", async () => {
+            const { prePass, geometryBuffer } = await setupFallback();
+            const textures = prePass.defaultRT.textures.map((texture) => texture.getInternalTexture()!);
+            const own = geometryBuffer.getGBuffer().renderTarget!;
+
+            prePass.doNotUseGeometryRendererFallback = true;
+            prePass.markAsDirty();
+            frame();
+
+            expect(scene.geometryBufferRenderer).toBeFalsy();
+            expect(alive.has(own)).toBe(false);
+            expect(prePass.defaultRT.textures.map((texture) => texture.getInternalTexture())).toEqual(textures);
+            expect(textures.every((texture) => texture._references === 1)).toBe(true);
         });
     });
 

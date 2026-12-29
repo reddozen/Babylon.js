@@ -120,10 +120,13 @@ export class PrePassRendererSceneComponent implements ISceneComponent {
         }
     }
 
-    private _afterRenderingMeshStage(mesh: AbstractMesh) {
+    private _afterRenderingMeshStage(mesh: AbstractMesh, subMesh: SubMesh, batch: _InstancesBatch, effect: Nullable<Effect>) {
         const scene = mesh.getScene();
 
         if (scene.prePassRenderer) {
+            if (effect) {
+                scene.prePassRenderer._renderGeometryBufferFallback(effect, subMesh, batch);
+            }
             scene.prePassRenderer.restoreAttachments();
         }
     }
